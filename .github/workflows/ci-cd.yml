@@ -1,0 +1,73 @@
+name: CI/CD - Frontend Deployment to EKS
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: frontend
+  CLUSTER_NAME: microservices-eks-prod
+  CONTAINER_NAME: frontend
+  K8S_NAMESPACE: default
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ---------------------------
+      # AWS OIDC Authentication
+      # ---------------------------
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: "arn:aws:iam::868998551456:role/GitHubOIDC-Terraform"
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ---------------------------
+      # Build Docker Image
+      # ---------------------------
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push Docker image
+        run: |
+          IMAGE_TAG=$(echo $GITHUB_SHA | cut -c1-7)
+          docker build -t $ECR_REPOSITORY:latest -t $ECR_REPOSITORY:$IMAGE_TAG ./docker
+          docker tag $ECR_REPOSITORY:$IMAGE_TAG ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:$IMAGE_TAG
+          docker tag $ECR_REPOSITORY:latest ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }} --all-tags
+
+      # ---------------------------
+      # Configure kubectl
+      # ---------------------------
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME
+
+      # ---------------------------
+      # Deploy to EKS
+      # ---------------------------
+      - name: Deploy new version to EKS
+        run: |
+          IMAGE_URI=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          echo "Deploying image: $IMAGE_URI"
+
+          # Patch deployment image
+          kubectl set image deployment/${{ env.CONTAINER_NAME }} \
+            ${{ env.CONTAINER_NAME }}=$IMAGE_URI \
+            --namespace $K8S_NAMESPACE
+
+          # Verify rollout
+          kubectl rollout status deployment/${{ env.CONTAINER_NAME }} --namespace $K8S_NAMESPACE
